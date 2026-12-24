@@ -1,5 +1,9 @@
-import { randomUUID } from "node:crypto";
-import express, { type Express, type Response } from "express";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import express, {
+  type ErrorRequestHandler,
+  type Express,
+  type Response,
+} from "express";
 import {
   ALGORAND_ASSETS,
   buildAlgorandPayTransactionRequestUri,
@@ -35,12 +39,50 @@ export interface GatewayAppContext {
   ledger: SettlementLedger;
 }
 
+function formatUsdMicro(usdMicro: bigint): string {
+  const full = formatBaseUnitsToDecimal(usdMicro, 6);
+  const [whole, frac = "000000"] = full.split(".");
+  const trimmedFrac = frac.replace(/0+$/, "");
+  const paddedFrac = trimmedFrac.length < 2 ? trimmedFrac.padEnd(2, "0") : trimmedFrac;
+  return `${whole}.${paddedFrac}`;
+}
+
+function constantTimeSecretEqual(candidate: string, expected: string): boolean {
+  const a = createHash("sha256").update(candidate, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+function extractApiKey(req: express.Request): string | null {
+  const xApiKey = req.header("x-api-key");
+  if (typeof xApiKey === "string" && xApiKey.trim().length > 0) {
+    return xApiKey.trim();
+  }
+  const auth = req.header("authorization");
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match && match[1] && match[1].trim().length > 0) {
+      return match[1].trim();
+    }
+  }
+  return null;
+}
+
 function resolvePublicBase(config: GatewayConfig, req: express.Request): string {
   if (config.publicBaseUrl) return config.publicBaseUrl;
-  const host = req.get("host") || `127.0.0.1:${config.port}`;
-  const isLocal = host.startsWith("127.0.0.1") || host.startsWith("localhost");
-  const proto = isLocal ? "http" : "https";
-  return `${proto}://${host}`;
+  const rawHost = (req.get("host") || "").trim();
+  const match = /^([a-zA-Z0-9.-]+)(?::(\d{1,5}))?$/.exec(rawHost);
+  if (match) {
+    const hostname = match[1]!.toLowerCase();
+    const portStr = match[2];
+    const portNum = portStr ? Number(portStr) : null;
+    const portValid =
+      portNum === null || (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535);
+    if (portValid && (hostname === "localhost" || hostname === "127.0.0.1")) {
+      return `http://${hostname}${portStr ? `:${portStr}` : ""}`;
+    }
+  }
+  return `http://127.0.0.1:${config.port}`;
 }
 
 export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
@@ -50,6 +92,10 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
   const nowFn = deps.now ?? (() => Date.now());
 
   const sseSubscribers = new Map<string, Set<Response>>();
+  const sseConnectionsByIp = new Map<string, number>();
+  let totalSseConnections = 0;
+  const maxSseConnections = config.maxSseConnections ?? 200;
+  const maxSseConnectionsPerIp = config.maxSseConnectionsPerIp ?? 10;
 
   const broadcastSession = (session: PaymentSessionRecord) => {
     const subs = sseSubscribers.get(session.sessionId);
@@ -63,7 +109,11 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
       updatedAt: session.updatedAt,
     })}\n\n`;
     for (const res of subs) {
-      res.write(frame);
+      try {
+        res.write(frame);
+      } catch {
+        // ignore broken client socket
+      }
     }
   };
 
@@ -75,23 +125,50 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
     res.status(200).json({
       ok: true,
       service: "algorand-pay-gateway",
-      primaryIndexerUrl: config.primaryIndexerUrl,
-      fallbackIndexerUrl: config.fallbackIndexerUrl,
     });
   });
 
   app.get("/v1/assets", (_req, res) => {
     res.status(200).json({
       ok: true,
-      assets: Object.values(ALGORAND_ASSETS).map((a) => ({
-        ...a,
-        quoteRateMicroUsd: config.assetUsdRatesMicro[a.symbol].toString(),
-      })),
+      assets: config.enabledAssets
+        .map((sym) => {
+          const meta = ALGORAND_ASSETS[sym];
+          const rate = config.assetUsdRatesMicro[sym];
+          if (!meta || rate === undefined) return null;
+          return {
+            ...meta,
+            quoteRateMicroUsd: rate.toString(),
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null),
     });
   });
 
   app.post("/v1/sessions", async (req, res, next) => {
     try {
+      // CRITICAL-1: Constant-time merchant API key auth (fail-closed unless explicit test-only opt-in)
+      if (!config.apiKey) {
+        if (config.allowUnauthenticatedSessions !== true) {
+          res.status(503).json({
+            ok: false,
+            code: "GATEWAY_AUTH_NOT_CONFIGURED",
+            message: "Merchant API key authentication is not configured.",
+          });
+          return;
+        }
+      } else {
+        const providedKey = extractApiKey(req);
+        if (!providedKey || !constantTimeSecretEqual(providedKey, config.apiKey)) {
+          res.status(401).json({
+            ok: false,
+            code: "UNAUTHORIZED",
+            message: "Valid merchant API key is required.",
+          });
+          return;
+        }
+      }
+
       const body = req.body as Record<string, unknown>;
       const rawAmountUsd =
         typeof body?.amountUsd === "string" ? body.amountUsd.trim() : "";
@@ -110,6 +187,16 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
         return;
       }
 
+      const quoteRateMicroUsd = config.assetUsdRatesMicro[asset.symbol];
+      if (!config.enabledAssets.includes(asset.symbol) || quoteRateMicroUsd === undefined) {
+        res.status(400).json({
+          ok: false,
+          code: "ASSET_DISABLED",
+          message: `Asset ${asset.symbol} is disabled on this gateway. Enabled assets: ${config.enabledAssets.join(", ")}.`,
+        });
+        return;
+      }
+
       let usdMicro: bigint;
       try {
         usdMicro = parseDecimalToBaseUnits(rawAmountUsd, 6);
@@ -123,7 +210,6 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
         return;
       }
 
-      const quoteRateMicroUsd = config.assetUsdRatesMicro[asset.symbol];
       const expectedBaseUnits = usdMicroToAssetBaseUnits({
         usdMicro,
         assetPriceUsdMicro: quoteRateMicroUsd,
@@ -188,7 +274,7 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
         recipient: config.merchantWallet,
         assetSymbol: asset.symbol,
         assetId: asset.assetId,
-        amountUsd: formatBaseUnitsToDecimal(usdMicro, 2),
+        amountUsd: formatUsdMicro(usdMicro),
         quoteRateMicroUsd: quoteRateMicroUsd.toString(),
         expectedBaseUnits: expectedBaseUnits.toString(),
         reference,
@@ -229,7 +315,7 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
     res.status(200).json({ ok: true, ...checked.session });
   });
 
-  // Live SSE confirmation stream
+  // Live SSE confirmation stream with global and per-IP connection caps
   app.get("/v1/sessions/:sessionId/events", (req, res) => {
     const sessionId = String(req.params.sessionId ?? "").trim();
     const session = ledger.getSession(sessionId);
@@ -241,6 +327,20 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
       });
       return;
     }
+
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    const ipCount = sseConnectionsByIp.get(clientIp) ?? 0;
+    if (totalSseConnections >= maxSseConnections || ipCount >= maxSseConnectionsPerIp) {
+      res.status(429).json({
+        ok: false,
+        code: "SSE_LIMIT_EXCEEDED",
+        message: "Too many concurrent SSE connections.",
+      });
+      return;
+    }
+
+    totalSseConnections += 1;
+    sseConnectionsByIp.set(clientIp, ipCount + 1);
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -254,28 +354,50 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
     }
     subs.add(res);
 
-    res.write(
-      `data: ${JSON.stringify({
-        sessionId: session.sessionId,
-        status: session.status,
-        txId: session.txId,
-        confirmedRound: session.confirmedRound,
-        receivedBaseUnits: session.receivedBaseUnits,
-        updatedAt: session.updatedAt,
-      })}\n\n`,
-    );
-
-    const heartbeat = setInterval(() => {
-      res.write(": heartbeat\n\n");
-    }, 15_000);
-
-    req.on("close", () => {
+    let cleanedUp = false;
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       clearInterval(heartbeat);
       subs?.delete(res);
       if (subs && subs.size === 0) {
         sseSubscribers.delete(sessionId);
       }
-    });
+      totalSseConnections = Math.max(0, totalSseConnections - 1);
+      const nextCount = (sseConnectionsByIp.get(clientIp) ?? 1) - 1;
+      if (nextCount <= 0) {
+        sseConnectionsByIp.delete(clientIp);
+      } else {
+        sseConnectionsByIp.set(clientIp, nextCount);
+      }
+    };
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(": heartbeat\n\n");
+      } catch {
+        cleanup();
+      }
+    }, 15_000);
+
+    try {
+      res.write(
+        `data: ${JSON.stringify({
+          sessionId: session.sessionId,
+          status: session.status,
+          txId: session.txId,
+          confirmedRound: session.confirmedRound,
+          receivedBaseUnits: session.receivedBaseUnits,
+          updatedAt: session.updatedAt,
+        })}\n\n`,
+      );
+    } catch {
+      cleanup();
+      return;
+    }
+
+    req.on("close", cleanup);
+    res.on("close", cleanup);
   });
 
   // Deterministic on-chain confirmation verification + atomic settlement + HMAC webhook
@@ -335,6 +457,7 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
             recipient: session.recipient,
             reference: session.reference,
             assetId: session.assetId,
+            expectedBaseUnits: BigInt(session.expectedBaseUnits),
             primaryIndexerUrl: config.primaryIndexerUrl,
             fallbackIndexerUrl: config.fallbackIndexerUrl,
           },
@@ -344,7 +467,7 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
           res.status(502).json({
             ok: false,
             code: "RPC_ERROR",
-            message: discovered.message,
+            message: "Algorand indexer verification is temporarily unavailable.",
           });
           return;
         }
@@ -363,6 +486,7 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
         return;
       }
 
+      let lastRpcError = false;
       for (const txId of candidateTxIds) {
         if (ledger.isTxIdClaimed(txId)) {
           if (typeof body.txId === "string" && body.txId.trim().length > 0) {
@@ -383,6 +507,7 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
             expectedAssetId: session.assetId,
             expectedBaseUnits: BigInt(session.expectedBaseUnits),
             expectedReference: session.reference,
+            minRoundTimeUnix: Math.floor(Date.parse(session.createdAt) / 1000),
             expiresAtUnix: session.expiresAtUnix,
             primaryIndexerUrl: config.primaryIndexerUrl,
             fallbackIndexerUrl: config.fallbackIndexerUrl,
@@ -391,6 +516,9 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
         );
 
         if (!verified.ok) {
+          if (verified.code === "RPC_ERROR") {
+            lastRpcError = true;
+          }
           if (typeof body.txId === "string" && body.txId.trim().length > 0) {
             const statusMap: Record<typeof verified.code, number> = {
               INVALID_TXID: 400,
@@ -408,7 +536,10 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
             res.status(statusMap[verified.code]).json({
               ok: false,
               code: verified.code,
-              message: verified.message,
+              message:
+                verified.code === "RPC_ERROR"
+                  ? "Algorand verification RPC is temporarily unavailable."
+                  : verified.message,
             });
             return;
           }
@@ -485,6 +616,15 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
           txId: settled.session.txId,
           confirmedRound: settled.session.confirmedRound,
           session: settled.session,
+        });
+        return;
+      }
+
+      if (lastRpcError) {
+        res.status(502).json({
+          ok: false,
+          code: "RPC_ERROR",
+          message: "Algorand verification RPC is temporarily unavailable.",
         });
         return;
       }
@@ -581,7 +721,11 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
         fetchFn,
       );
       if (!spRes.ok) {
-        res.status(502).json({ ok: false, code: "RPC_ERROR", message: spRes.message });
+        res.status(502).json({
+          ok: false,
+          code: "RPC_ERROR",
+          message: "Algorand node parameters are temporarily unavailable.",
+        });
         return;
       }
 
@@ -595,6 +739,8 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
         authAddr,
       });
 
+      const assetDecimals =
+        ALGORAND_ASSETS[session.assetSymbol as keyof typeof ALGORAND_ASSETS]?.decimals ?? 6;
       res.status(200).json({
         transaction: built.txnBase64,
         transactions: [built.txnBase64],
@@ -602,12 +748,50 @@ export function createGatewayApp(deps: GatewayAppDeps): GatewayAppContext {
         reference: session.reference,
         message:
           session.message ||
-          `Pay ${formatBaseUnitsToDecimal(BigInt(session.expectedBaseUnits), 6)} ${session.assetSymbol}`,
+          `Pay ${formatBaseUnitsToDecimal(BigInt(session.expectedBaseUnits), assetDecimals)} ${session.assetSymbol}`,
       });
     } catch (err) {
       next(err);
     }
   });
+
+  app.use((_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: "NOT_FOUND",
+      message: "Endpoint not found.",
+    });
+  });
+
+  const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
+    const status =
+      typeof (err as { status?: unknown })?.status === "number"
+        ? (err as { status: number }).status
+        : 500;
+    if (status === 400 && err instanceof SyntaxError) {
+      res.status(400).json({
+        ok: false,
+        code: "MALFORMED_JSON",
+        message: "Request body contains malformed JSON.",
+      });
+      return;
+    }
+    if (status === 413) {
+      res.status(413).json({
+        ok: false,
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Request payload exceeds size limit.",
+      });
+      return;
+    }
+    res.status(500).json({
+      ok: false,
+      code: "INTERNAL_ERROR",
+      message: "An unexpected internal error occurred.",
+    });
+  };
+
+  app.use(errorHandler);
 
   return { app, config, ledger };
 }

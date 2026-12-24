@@ -33,17 +33,38 @@ describe("@frynetworks/algorand-pay-gateway — Quote Lock, SSE, Interactive Tx,
     const ts = "1800000000";
     const sig = signWebhookPayload(payload, ts, secret);
 
-    expect(verifyWebhookSignature(payload, ts, sig, secret)).toBe(true);
-    expect(verifyWebhookSignature(payload + " ", ts, sig, secret)).toBe(false);
-    expect(verifyWebhookSignature(payload, "1800000001", sig, secret)).toBe(false);
-    expect(verifyWebhookSignature(payload, ts, sig, "wrong_secret")).toBe(false);
-    expect(verifyWebhookSignature(payload, ts, "not-hex", secret)).toBe(false);
+    expect(
+      verifyWebhookSignature(payload, ts, sig, secret, { nowSeconds: 1800000000 }),
+    ).toBe(true);
+    expect(
+      verifyWebhookSignature(payload, ts, sig, secret, { nowSeconds: 1800000300 }),
+    ).toBe(true);
+    // Reject stale / future timestamp outside +-300s window
+    expect(
+      verifyWebhookSignature(payload, ts, sig, secret, { nowSeconds: 1800000301 }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(payload, ts, sig, secret, { nowSeconds: 1799999699 }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(payload + " ", ts, sig, secret, { nowSeconds: 1800000000 }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(payload, "1800000001", sig, secret, { nowSeconds: 1800000000 }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(payload, ts, sig, "wrong_secret", { nowSeconds: 1800000000 }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(payload, ts, "not-hex", secret, { nowSeconds: 1800000000 }),
+    ).toBe(false);
   });
 
-  it("runs full gateway lifecycle: quote lock, interactive tx, SSE confirmation, HMAC webhook, and replay rejection", async () => {
+  it("runs full gateway lifecycle: auth, exact amountUsd, quote lock, interactive tx, SSE confirmation & caps, HMAC webhook, and replay rejection", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "algopay-gw-"));
     const dbPath = join(tempDir, "gateway.db");
     let nowMs = 1_800_000_000_000;
+    const apiKey = "gw_live_merchant_api_key_secret_001";
 
     const webhookDeliveries: Array<{
       body: string;
@@ -103,10 +124,13 @@ describe("@frynetworks/algorand-pay-gateway — Quote Lock, SSE, Interactive Tx,
     const config = loadGatewayConfig({
       PORT: "0",
       MERCHANT_WALLET: MERCHANT_ADDR,
+      GATEWAY_API_KEY: apiKey,
       SQLITE_PATH: dbPath,
       WEBHOOK_URL: "https://merchant.example.com/webhooks/algopay",
       WEBHOOK_SECRET: "whsec_live_test_999",
       QUOTE_TTL_SECONDS: "600",
+      RATE_ALGO_USD_MICRO: "250000",
+      MAX_SSE_CONNECTIONS_PER_IP: "2",
     });
 
     const ctx = createGatewayApp({
@@ -126,20 +150,67 @@ describe("@frynetworks/algorand-pay-gateway — Quote Lock, SSE, Interactive Tx,
       rmSync(tempDir, { recursive: true, force: true });
     });
 
-    // 1. Health & assets
+    // 1. Health hides internal indexer URLs; assets list only enabled assets (USDC + explicitly opted-in ALGO)
     const healthRes = await fetch(`${baseUrl}/health`);
     expect(healthRes.status).toBe(200);
+    const healthText = await healthRes.text();
+    expect(healthText).not.toContain("primaryIndexerUrl");
+    expect(healthText).not.toContain("ATLAS00");
+
     const assetsRes = await fetch(`${baseUrl}/v1/assets`);
     expect(assetsRes.status).toBe(200);
     const assetsJson = (await assetsRes.json()) as { assets: Array<{ symbol: string }> };
-    expect(assetsJson.assets.map((a) => a.symbol)).toEqual(
-      expect.arrayContaining(["ALGO", "USDC", "FRY", "FRY3", "FVPN"]),
-    );
+    expect(assetsJson.assets.map((a) => a.symbol)).toEqual(["USDC", "ALGO"]);
 
-    // 2. Create session with quote lock (USDC $250.00)
-    const createRes = await fetch(`${baseUrl}/v1/sessions`, {
+    // 1b. Unauthenticated / invalid API key POST /v1/sessions rejected with 401
+    const unauthRes = await fetch(`${baseUrl}/v1/sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amountUsd: "250.00", asset: "USDC" }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const wrongKeyRes = await fetch(`${baseUrl}/v1/sessions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer wrong_key_xyz",
+      },
+      body: JSON.stringify({ amountUsd: "250.00", asset: "USDC" }),
+    });
+    expect(wrongKeyRes.status).toBe(401);
+
+    // 1c. Malformed JSON returns JSON-only 400 (never HTML)
+    const badJsonRes = await fetch(`${baseUrl}/v1/sessions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": apiKey,
+      },
+      body: "{bad json",
+    });
+    expect(badJsonRes.status).toBe(400);
+    expect(badJsonRes.headers.get("content-type")).toContain("application/json");
+
+    // 1d. Volatile asset without explicit rate (FRY) is rejected with 400
+    const disabledAssetRes = await fetch(`${baseUrl}/v1/sessions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ amountUsd: "250.00", asset: "FRY" }),
+    });
+    expect(disabledAssetRes.status).toBe(400);
+
+    // 2. Create session with quote lock (USDC $250.00) -> exact amountUsd === "250.00" (C1 fix)
+    const createRes = await fetch(`${baseUrl}/v1/sessions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        Host: "localhost.attacker.com",
+      },
       body: JSON.stringify({
         amountUsd: "250.00",
         asset: "USDC",
@@ -151,14 +222,18 @@ describe("@frynetworks/algorand-pay-gateway — Quote Lock, SSE, Interactive Tx,
     expect(createRes.status).toBe(201);
     const s1 = (await createRes.json()) as {
       sessionId: string;
+      amountUsd: string;
       reference: string;
       expectedBaseUnits: string;
       assetId: number;
       algorandPayUrl: string;
+      txRequestUrl: string;
       qrSvg: string;
       qrDataUrl: string;
     };
     sessionRef = s1.reference;
+    expect(s1.amountUsd).toBe("250.00");
+    expect(decodeURIComponent(s1.txRequestUrl)).not.toContain("localhost.attacker.com");
     expect(s1.assetId).toBe(31566704);
     expect(s1.expectedBaseUnits).toBe("250000000");
     expect(s1.algorandPayUrl).toContain(MERCHANT_ADDR);
@@ -176,13 +251,22 @@ describe("@frynetworks/algorand-pay-gateway — Quote Lock, SSE, Interactive Tx,
     const txPostJson = (await txPostRes.json()) as { transaction: string };
     expect(txPostJson.transaction.length).toBeGreaterThan(40);
 
-    // 4. Open SSE stream and verify confirmation arrives live
+    // 4. Open SSE stream and enforce per-IP cap (max 2)
     const sseController = new AbortController();
+    const sseController2 = new AbortController();
     const sseRes = await fetch(`${baseUrl}/v1/sessions/${s1.sessionId}/events`, {
       signal: sseController.signal,
     });
     expect(sseRes.status).toBe(200);
     expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    const sseRes2 = await fetch(`${baseUrl}/v1/sessions/${s1.sessionId}/events`, {
+      signal: sseController2.signal,
+    });
+    expect(sseRes2.status).toBe(200);
+    const sseRes3 = await fetch(`${baseUrl}/v1/sessions/${s1.sessionId}/events`);
+    expect(sseRes3.status).toBe(429);
+    sseController2.abort();
+
     const reader = sseRes.body!.getReader();
     const decoder = new TextDecoder();
     const firstChunk = await reader.read();
@@ -208,7 +292,9 @@ describe("@frynetworks/algorand-pay-gateway — Quote Lock, SSE, Interactive Tx,
     expect(webhookDeliveries).toHaveLength(1);
     const wh = webhookDeliveries[0]!;
     expect(
-      verifyWebhookSignature(wh.body, wh.timestamp, wh.signature, "whsec_live_test_999"),
+      verifyWebhookSignature(wh.body, wh.timestamp, wh.signature, "whsec_live_test_999", {
+        nowSeconds: Math.floor(nowMs / 1000),
+      }),
     ).toBe(true);
     expect(JSON.parse(wh.body).event).toBe("session.confirmed");
 
@@ -224,7 +310,10 @@ describe("@frynetworks/algorand-pay-gateway — Quote Lock, SSE, Interactive Tx,
     // 7. Replay protection: create a 2nd session and attempt to reuse validTxId -> 409 TXID_ALREADY_USED
     const s2Res = await fetch(`${baseUrl}/v1/sessions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": apiKey,
+      },
       body: JSON.stringify({
         amountUsd: "250.00",
         asset: "USDC",
@@ -245,13 +334,18 @@ describe("@frynetworks/algorand-pay-gateway — Quote Lock, SSE, Interactive Tx,
     // 8. Expiry guard: advance clock past TTL -> 410 SESSION_EXPIRED
     const s3Res = await fetch(`${baseUrl}/v1/sessions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
       body: JSON.stringify({
         amountUsd: "10.00",
         asset: "ALGO",
       }),
     });
-    const s3 = (await s3Res.json()) as { sessionId: string };
+    expect(s3Res.status).toBe(201);
+    const s3 = (await s3Res.json()) as { sessionId: string; amountUsd: string };
+    expect(s3.amountUsd).toBe("10.00");
     nowMs += 601_000;
     const expRes = await fetch(`${baseUrl}/v1/sessions/${s3.sessionId}/verify`, {
       method: "POST",

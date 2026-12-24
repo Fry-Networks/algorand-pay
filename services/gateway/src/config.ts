@@ -11,25 +11,31 @@ export interface GatewayConfig {
   host: string;
   port: number;
   merchantWallet: string;
+  apiKey: string;
+  /** Explicit test-only escape hatch; loadGatewayConfig always keeps this false (fail-closed). */
+  allowUnauthenticatedSessions?: boolean;
   publicBaseUrl: string;
   primaryIndexerUrl: string;
   fallbackIndexerUrl: string;
   primaryAlgodUrl: string;
   fallbackAlgodUrl: string;
   quoteTtlSeconds: number;
+  maxSseConnections: number;
+  maxSseConnectionsPerIp: number;
   sqlitePath: string;
   webhookUrl: string;
   webhookSecret: string;
+  /** Enabled Algorand assets (defaults to ["USDC"]; volatile assets require explicit rate opt-in). */
+  enabledAssets: AlgorandAssetSymbol[];
   /** Asset spot rates in micro-USD per 1 whole unit (1 USD = 1_000_000n). */
-  assetUsdRatesMicro: Record<AlgorandAssetSymbol, bigint>;
+  assetUsdRatesMicro: Partial<Record<AlgorandAssetSymbol, bigint>>;
 }
 
-function parsePositiveBigIntEnv(
+function parseOptionalPositiveBigIntEnv(
   raw: string | undefined,
-  fallback: bigint,
   name: string,
-): bigint {
-  if (!raw || raw.trim() === "") return fallback;
+): bigint | undefined {
+  if (!raw || raw.trim() === "") return undefined;
   if (!/^\d+$/.test(raw.trim())) {
     throw new Error(`${name} must be a positive integer string.`);
   }
@@ -38,6 +44,22 @@ function parsePositiveBigIntEnv(
     throw new Error(`${name} must be greater than zero.`);
   }
   return val;
+}
+
+function parsePositiveIntEnv(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  name: string,
+): number {
+  if (!raw || raw.trim() === "") return fallback;
+  const trimmed = raw.trim();
+  const parsed = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+  }
+  return parsed;
 }
 
 export function loadGatewayConfig(
@@ -57,6 +79,7 @@ export function loadGatewayConfig(
     );
   }
 
+  const apiKey = env.GATEWAY_API_KEY?.trim() || "";
   const publicBaseUrl = (env.PUBLIC_BASE_URL?.trim() || "").replace(/\/+$/, "");
   const primaryIndexerUrl = (
     env.ALGORAND_INDEXER_URL?.trim() ||
@@ -78,42 +101,76 @@ export function loadGatewayConfig(
     DEFAULT_NODELY_ALGOD_URL
   ).replace(/\/+$/, "");
 
-  const ttlRaw = env.QUOTE_TTL_SECONDS?.trim() || "900";
-  const quoteTtlSeconds = Number(ttlRaw);
-  if (
-    !/^\d+$/.test(ttlRaw) ||
-    !Number.isInteger(quoteTtlSeconds) ||
-    quoteTtlSeconds < 60 ||
-    quoteTtlSeconds > 86_400
-  ) {
-    throw new Error("QUOTE_TTL_SECONDS must be an integer between 60 and 86400.");
-  }
+  const quoteTtlSeconds = parsePositiveIntEnv(
+    env.QUOTE_TTL_SECONDS,
+    900,
+    60,
+    86_400,
+    "QUOTE_TTL_SECONDS",
+  );
+  const maxSseConnections = parsePositiveIntEnv(
+    env.MAX_SSE_CONNECTIONS,
+    200,
+    1,
+    10_000,
+    "MAX_SSE_CONNECTIONS",
+  );
+  const maxSseConnectionsPerIp = parsePositiveIntEnv(
+    env.MAX_SSE_CONNECTIONS_PER_IP,
+    10,
+    1,
+    1_000,
+    "MAX_SSE_CONNECTIONS_PER_IP",
+  );
 
   const sqlitePath = env.SQLITE_PATH?.trim() || "/var/lib/algorand-pay/gateway.db";
   const webhookUrl = env.WEBHOOK_URL?.trim() || "";
   const webhookSecret = env.WEBHOOK_SECRET?.trim() || "";
 
-  const assetUsdRatesMicro: Record<AlgorandAssetSymbol, bigint> = {
+  // C2: Fail closed to USDC-only unless volatile assets are explicitly opted-in with positive rates.
+  const assetUsdRatesMicro: Partial<Record<AlgorandAssetSymbol, bigint>> = {
     USDC: 1_000_000n,
-    ALGO: parsePositiveBigIntEnv(env.RATE_ALGO_USD_MICRO, 250_000n, "RATE_ALGO_USD_MICRO"),
-    FRY: parsePositiveBigIntEnv(env.RATE_FRY_USD_MICRO, 1_000n, "RATE_FRY_USD_MICRO"),
-    FRY3: parsePositiveBigIntEnv(env.RATE_FRY3_USD_MICRO, 1_000n, "RATE_FRY3_USD_MICRO"),
-    FVPN: parsePositiveBigIntEnv(env.RATE_FVPN_USD_MICRO, 1_000n, "RATE_FVPN_USD_MICRO"),
   };
+  const algoRate = parseOptionalPositiveBigIntEnv(env.RATE_ALGO_USD_MICRO, "RATE_ALGO_USD_MICRO");
+  if (algoRate !== undefined) assetUsdRatesMicro.ALGO = algoRate;
+  const fryRate = parseOptionalPositiveBigIntEnv(env.RATE_FRY_USD_MICRO, "RATE_FRY_USD_MICRO");
+  if (fryRate !== undefined) assetUsdRatesMicro.FRY = fryRate;
+  const fry3Rate = parseOptionalPositiveBigIntEnv(env.RATE_FRY3_USD_MICRO, "RATE_FRY3_USD_MICRO");
+  if (fry3Rate !== undefined) assetUsdRatesMicro.FRY3 = fry3Rate;
+  const fvpnRate = parseOptionalPositiveBigIntEnv(env.RATE_FVPN_USD_MICRO, "RATE_FVPN_USD_MICRO");
+  if (fvpnRate !== undefined) assetUsdRatesMicro.FVPN = fvpnRate;
+
+  const allConfiguredSymbols = (["USDC", "ALGO", "FRY", "FRY3", "FVPN"] as const).filter(
+    (sym) => assetUsdRatesMicro[sym] !== undefined,
+  );
+  const rawAllowlist = env.ENABLED_ASSETS?.trim();
+  const enabledAssets: AlgorandAssetSymbol[] = rawAllowlist
+    ? allConfiguredSymbols.filter((sym) =>
+        rawAllowlist
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .includes(sym),
+      )
+    : [...allConfiguredSymbols];
 
   return {
     host,
     port,
     merchantWallet,
+    apiKey,
+    allowUnauthenticatedSessions: false,
     publicBaseUrl,
     primaryIndexerUrl,
     fallbackIndexerUrl,
     primaryAlgodUrl,
     fallbackAlgodUrl,
     quoteTtlSeconds,
+    maxSseConnections,
+    maxSseConnectionsPerIp,
     sqlitePath,
     webhookUrl,
     webhookSecret,
+    enabledAssets: enabledAssets.length > 0 ? enabledAssets : ["USDC"],
     assetUsdRatesMicro,
   };
 }

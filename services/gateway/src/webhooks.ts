@@ -11,11 +11,17 @@ export function signWebhookPayload(
     .digest("hex");
 }
 
+export interface VerifyWebhookSignatureOptions {
+  nowSeconds?: number;
+  maxSkewSeconds?: number;
+}
+
 export function verifyWebhookSignature(
   rawBody: string,
   timestampSeconds: string,
   signatureHex: string,
   secret: string,
+  options?: VerifyWebhookSignatureOptions,
 ): boolean {
   if (
     typeof rawBody !== "string" ||
@@ -23,8 +29,18 @@ export function verifyWebhookSignature(
     typeof signatureHex !== "string" ||
     typeof secret !== "string" ||
     !secret ||
+    !/^\d+$/.test(timestampSeconds) ||
     !/^[0-9a-f]{64}$/i.test(signatureHex)
   ) {
+    return false;
+  }
+  const parsedTs = Number(timestampSeconds);
+  if (!Number.isSafeInteger(parsedTs) || parsedTs <= 0) {
+    return false;
+  }
+  const maxSkewSeconds = options?.maxSkewSeconds ?? 300;
+  const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSeconds - parsedTs) > maxSkewSeconds) {
     return false;
   }
   const expected = signWebhookPayload(rawBody, timestampSeconds, secret);

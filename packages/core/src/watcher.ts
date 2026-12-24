@@ -41,6 +41,7 @@ export interface VerifyAlgorandPaymentInput {
   expectedAssetId: number;
   expectedBaseUnits: bigint;
   expectedReference: string;
+  minRoundTimeUnix?: number;
   expiresAtUnix?: number;
   allowRekeyed?: boolean;
   primaryIndexerUrl?: string;
@@ -86,6 +87,7 @@ export interface FindPaymentsByReferenceInput {
   recipient: string;
   reference: string;
   assetId?: number;
+  expectedBaseUnits?: bigint;
   minRound?: number;
   limit?: number;
   primaryIndexerUrl?: string;
@@ -126,6 +128,7 @@ async function fetchJsonWithFailover(
   | { ok: false; message: string }
 > {
   const errors: string[] = [];
+  let last404: { data: unknown; url: string } | null = null;
   for (const url of urls) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -137,31 +140,34 @@ async function fetchJsonWithFailover(
       });
       clearTimeout(timer);
       if (res.status === 404) {
-        // Authoritative 404 from a healthy indexer; return 404 directly
+        // Do NOT short-circuit on primary 404 (e.g. algod node missing indexer route);
+        // continue to fallback endpoints and return 404 only if all endpoints report 404.
         let data: unknown = null;
         try {
           data = await res.json();
         } catch {
           data = null;
         }
-        return { ok: true, status: 404, data, url };
+        last404 = { data, url };
+        continue;
       }
       if (!res.ok) {
-        errors.push(`${url} -> HTTP ${res.status}`);
+        errors.push(`HTTP ${res.status}`);
         continue;
       }
       const data = await res.json();
       return { ok: true, status: res.status, data, url };
-    } catch (err) {
+    } catch {
       clearTimeout(timer);
-      errors.push(
-        `${url} -> ${err instanceof Error ? err.message : String(err)}`,
-      );
+      errors.push("network_error");
     }
+  }
+  if (last404 !== null && errors.length === 0) {
+    return { ok: true, status: 404, data: last404.data, url: last404.url };
   }
   return {
     ok: false,
-    message: `All Algorand endpoints failed: ${errors.join("; ")}`,
+    message: `Algorand endpoints unavailable (${errors.join(", ") || "no healthy endpoint"}).`,
   };
 }
 
@@ -193,13 +199,30 @@ function evaluateSingleTxn(
   const roundTime = rootTx["round-time"] ?? tx["round-time"];
   if (
     input.expiresAtUnix !== undefined &&
-    typeof roundTime === "number" &&
-    roundTime > input.expiresAtUnix
+    (typeof roundTime !== "number" ||
+      !Number.isInteger(roundTime) ||
+      roundTime <= 0 ||
+      roundTime > input.expiresAtUnix)
   ) {
     return {
       ok: false,
       code: "TX_EXPIRED",
-      message: `Transaction round-time (${roundTime}) exceeds payment expiry (${input.expiresAtUnix}).`,
+      message:
+        typeof roundTime === "number"
+          ? `Transaction round-time (${roundTime}) exceeds payment expiry (${input.expiresAtUnix}).`
+          : "Transaction is missing valid round-time required for expiry verification.",
+    };
+  }
+  if (
+    input.minRoundTimeUnix !== undefined &&
+    (typeof roundTime !== "number" ||
+      !Number.isInteger(roundTime) ||
+      roundTime < input.minRoundTimeUnix)
+  ) {
+    return {
+      ok: false,
+      code: "TX_EXPIRED",
+      message: "Transaction round-time precedes payment window start.",
     };
   }
 
@@ -433,6 +456,12 @@ export async function findAlgorandPaymentsByReference(
     params.set("tx-type", "axfer");
   } else if (input.assetId === 0) {
     params.set("tx-type", "pay");
+  }
+  if (input.expectedBaseUnits !== undefined && input.expectedBaseUnits > 0n) {
+    params.set(
+      "currency-greater-than",
+      (input.expectedBaseUnits - 1n).toString(),
+    );
   }
   if (input.minRound !== undefined && input.minRound > 0) {
     params.set("min-round", String(input.minRound));

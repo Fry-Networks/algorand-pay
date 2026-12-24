@@ -16,6 +16,18 @@ export interface AlgorandPayModalProps {
   onCheckNow?: () => void;
 }
 
+const SAFE_PNG_DATA_URL_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
+
+function resolveSafeQrImageSrc(qrDataUrl?: string, qrSvg?: string): string | null {
+  if (typeof qrDataUrl === "string" && SAFE_PNG_DATA_URL_RE.test(qrDataUrl.trim())) {
+    return qrDataUrl.trim();
+  }
+  if (typeof qrSvg === "string" && qrSvg.trim().startsWith("<svg")) {
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
+  }
+  return null;
+}
+
 export function AlgorandPayModal({
   open,
   uri,
@@ -34,6 +46,7 @@ export function AlgorandPayModal({
   if (!open) return null;
 
   const links = buildWalletDeepLinks(uri);
+  const safeQrSrc = resolveSafeQrImageSrc(qrDataUrl, qrSvg);
 
   const handleCopy = async () => {
     try {
@@ -83,14 +96,8 @@ export function AlgorandPayModal({
         ) : null}
 
         <div className="algopay-qr-box">
-          {qrDataUrl ? (
-            <img src={qrDataUrl} alt="Algorand Pay QR Code" width={280} height={280} />
-          ) : qrSvg ? (
-            <div
-              className="algopay-qr-svg"
-              aria-label="Algorand Pay QR Code"
-              dangerouslySetInnerHTML={{ __html: qrSvg }}
-            />
+          {safeQrSrc ? (
+            <img src={safeQrSrc} alt="Algorand Pay QR Code" width={280} height={280} />
           ) : null}
         </div>
 

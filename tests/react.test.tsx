@@ -74,5 +74,25 @@ describe("@frynetworks/algorand-pay-react — Deep Links, Checkout Button, QR Mo
     expect(modalHtml).toContain("https://lute.app/");
     expect(modalHtml).toContain("kibisis://");
     expect(modalHtml).toContain("PENDING_PAYMENT");
+    // M3 / CRITICAL-4: qrSvg rendered safely as <img src="data:image/svg+xml;charset=utf-8,...">, NEVER raw HTML
+    expect(modalHtml).toContain('src="data:image/svg+xml;charset=utf-8,');
+
+    // XSS payload in qrSvg must NOT render raw <script> tags
+    const xssHtml = renderToStaticMarkup(
+      React.createElement(AlgorandPayModal, {
+        open: true,
+        uri,
+        qrSvg: '<svg><script>alert(1)</script></svg>',
+        amountDisplay: "250.00",
+        assetSymbol: "USDC",
+        status: "PENDING_PAYMENT",
+        onClose: () => {},
+      }),
+    );
+    expect(xssHtml).not.toContain("<script>");
+
+    // Deep link builder rejects non-algorand/algorandpay schemes
+    expect(() => buildWalletDeepLinks("javascript:alert(1)")).toThrow();
+    expect(() => buildWalletDeepLinks("https://evil.example.com")).toThrow();
   });
 });

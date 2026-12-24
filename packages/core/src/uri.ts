@@ -118,8 +118,18 @@ export function buildAlgorandPayUri(input: BuildTransferUriInput): string {
 
   if (input.reference !== undefined) {
     const canonicalNote = formatReferenceNote(input.reference);
+    if (input.note !== undefined) {
+      assertNoControlChars(input.note, "note", 512);
+      if (parseReferenceNote(input.note) !== input.reference) {
+        throw new Error(
+          "note must start with canonical algopay:<reference> matching reference.",
+        );
+      }
+      params.set("note", input.note);
+    } else {
+      params.set("note", canonicalNote);
+    }
     params.set("reference", input.reference);
-    params.set("note", input.note ?? canonicalNote);
   } else if (input.note !== undefined) {
     assertNoControlChars(input.note, "note", 512);
     params.set("note", input.note);

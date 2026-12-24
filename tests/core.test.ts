@@ -407,20 +407,84 @@ describe("@frynetworks/algorand-pay-core — BigInt Math, Addresses, URIs, QR, T
     expect(expiredRes.ok).toBe(false);
     if (!expiredRes.ok) expect(expiredRes.code).toBe("TX_EXPIRED");
 
-    // 9. Reference discovery query
+    // 9. Reference discovery query passes currency-greater-than for dust-spam mitigation
+    let discoveryUrl = "";
     const found = await findAlgorandPaymentsByReference(
       {
         recipient: MERCHANT_ADDR,
         reference: ref,
         assetId: ALGORAND_ASSETS.USDC.assetId,
+        expectedBaseUnits: 250_000_000n,
       },
-      async () =>
-        new Response(JSON.stringify({ transactions: [validUsdcTx] }), { status: 200 }),
+      async (url) => {
+        discoveryUrl = String(url);
+        return new Response(JSON.stringify({ transactions: [validUsdcTx] }), { status: 200 });
+      },
     );
     expect(found.ok).toBe(true);
+    expect(discoveryUrl).toContain("currency-greater-than=249999999");
     if (found.ok) {
       expect(found.transactions).toHaveLength(1);
       expect(found.transactions[0]!.id).toBe(validTxId);
     }
+
+    // 10. Primary 404 MUST fail over to Nodely Indexer (H1)
+    const urls404: string[] = [];
+    const failover404Res = await verifyAlgorandPayment(
+      {
+        txId: validTxId,
+        expectedRecipient: MERCHANT_ADDR,
+        expectedAssetId: ALGORAND_ASSETS.USDC.assetId,
+        expectedBaseUnits: 250_000_000n,
+        expectedReference: ref,
+        expiresAtUnix: 1_800_000_600,
+      },
+      async (url) => {
+        urls404.push(String(url));
+        if (String(url).includes("ATLAS00:8190")) {
+          return new Response("404 page not found", { status: 404 });
+        }
+        return makeIndexerResponse(validUsdcTx);
+      },
+    );
+    expect(failover404Res.ok).toBe(true);
+    expect(urls404).toHaveLength(2);
+    expect(urls404[0]).toContain("ATLAS00:8190");
+    expect(urls404[1]).toContain("algonode.cloud");
+
+    // 11. Missing round-time fails closed when expiresAtUnix is set (M4)
+    const missingRoundTimeRes = await verifyAlgorandPayment(
+      {
+        txId: "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        expectedRecipient: MERCHANT_ADDR,
+        expectedAssetId: ALGORAND_ASSETS.USDC.assetId,
+        expectedBaseUnits: 250_000_000n,
+        expectedReference: ref,
+        expiresAtUnix: 1_800_000_600,
+      },
+      async () => {
+        const txNoTime = { ...validUsdcTx, id: "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" };
+        delete (txNoTime as Record<string, unknown>)["round-time"];
+        return makeIndexerResponse(txNoTime);
+      },
+    );
+    expect(missingRoundTimeRes.ok).toBe(false);
+    if (!missingRoundTimeRes.ok) expect(missingRoundTimeRes.code).toBe("TX_EXPIRED");
+
+    // 12. L1: buildAlgorandPayUri validates note control chars and reference matching
+    expect(() =>
+      buildAlgorandPayUri({
+        recipient: MERCHANT_ADDR,
+        reference: ref,
+        note: "algopay:wrong_ref_999",
+      }),
+    ).toThrow();
+    expect(() =>
+      buildAlgorandPayUri({
+        recipient: MERCHANT_ADDR,
+        reference: ref,
+        note: `algopay:${ref}\r\nInjected`,
+      }),
+    ).toThrow();
   });
 });
