@@ -1,0 +1,17 @@
+{
+  "name": "@frynetworks/algorand-pay-gateway",
+  "version": "1.0.0",
+  "description": "Containerized Express/TS Algorand Pay merchant gateway with quote lock, SSE confirmation stream, HMAC-SHA256 webhooks, and SQLite idempotent settlement ledger",
+  "type": "module",
+  "main": "./dist/server.js",
+  "types": "./dist/app.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@frynetworks/algorand-pay-core": "^1.0.0",
+    "express": "^5.1.0"
+  }
+}

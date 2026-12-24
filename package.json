@@ -1,0 +1,31 @@
+{
+  "name": "algorand-pay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Algorand Pay — Open-standard URI, QR, SDK, React checkout, and merchant gateway protocol for instant Algorand & ASA payments",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "workspaces": [
+    "packages/core",
+    "packages/react",
+    "services/gateway"
+  ],
+  "scripts": {
+    "build": "npm run build -w @frynetworks/algorand-pay-core && npm run build -w @frynetworks/algorand-pay-react && npm run build -w @frynetworks/algorand-pay-gateway",
+    "typecheck": "tsc -b --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.15.0",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.1.2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

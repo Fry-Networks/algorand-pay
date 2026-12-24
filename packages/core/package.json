@@ -1,0 +1,21 @@
+{
+  "name": "@frynetworks/algorand-pay-core",
+  "version": "1.0.0",
+  "description": "Core TypeScript SDK for Algorand Pay: URI/QR, ALGO/ASA/Group tx builder, deterministic BigInt confirmation watcher",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  }
+}

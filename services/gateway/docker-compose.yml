@@ -1,0 +1,27 @@
+services:
+  algorand-pay-gateway:
+    build:
+      context: ../..
+      dockerfile: services/gateway/Dockerfile
+    container_name: algorand-pay-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3097:3097"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3097"
+      MERCHANT_WALLET: "${MERCHANT_WALLET:?Set 58-char Algorand MERCHANT_WALLET}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-https://pay.frynetworks.com}"
+      ALGORAND_INDEXER_URL: "${ALGORAND_INDEXER_URL:-http://ATLAS00:8190}"
+      ALGORAND_FALLBACK_INDEXER_URL: "${ALGORAND_FALLBACK_INDEXER_URL:-https://mainnet-idx.algonode.cloud}"
+      ALGORAND_ALGOD_URL: "${ALGORAND_ALGOD_URL:-http://ATLAS00:8190}"
+      ALGORAND_FALLBACK_ALGOD_URL: "${ALGORAND_FALLBACK_ALGOD_URL:-https://mainnet-api.algonode.cloud}"
+      QUOTE_TTL_SECONDS: "${QUOTE_TTL_SECONDS:-900}"
+      SQLITE_PATH: "/var/lib/algorand-pay/gateway.db"
+      WEBHOOK_URL: "${WEBHOOK_URL:-}"
+      WEBHOOK_SECRET: "${WEBHOOK_SECRET:-}"
+    volumes:
+      - algorand_pay_ledger:/var/lib/algorand-pay
+
+volumes:
+  algorand_pay_ledger:
